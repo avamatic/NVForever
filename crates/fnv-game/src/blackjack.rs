@@ -673,6 +673,74 @@ pub struct BlackjackRequest {
     pub table: Option<FormId>,
 }
 
+/// Thread-safe bridge between the live `nvf-play` Blackjack menu and code mods
+/// (`NVF_GetBlackjackState` / `NVF_SendBlackjackInput`). Strictly fair: the engine only
+/// publishes publicly visible cards (never the dealer's hidden hole card or shoe order).
+#[derive(Default)]
+struct CodemodBridge {
+    snapshot_json: Option<String>,
+    pending_inputs: std::collections::VecDeque<String>,
+}
+
+fn codemod_bridge() -> &'static std::sync::Mutex<CodemodBridge> {
+    static BRIDGE: std::sync::OnceLock<std::sync::Mutex<CodemodBridge>> =
+        std::sync::OnceLock::new();
+    BRIDGE.get_or_init(|| std::sync::Mutex::new(CodemodBridge::default()))
+}
+
+/// Publish the current public Blackjack table snapshot (or `None` when the menu is closed).
+pub fn set_codemod_snapshot(snapshot_json: Option<String>) {
+    if let Ok(mut b) = codemod_bridge().lock() {
+        b.snapshot_json = snapshot_json;
+        if b.snapshot_json.is_none() {
+            b.pending_inputs.clear();
+        }
+    }
+}
+
+/// Drain input commands queued by code mods for the active Blackjack menu.
+pub fn drain_codemod_inputs() -> Vec<String> {
+    codemod_bridge()
+        .lock()
+        .map(|mut b| b.pending_inputs.drain(..).collect())
+        .unwrap_or_default()
+}
+
+/// Audited gameplay-extender functions exposed to code mods via `script::call`.
+pub(crate) fn codemod_call(
+    name: &str,
+    args: &[fnv_script::vm::XVal],
+) -> Option<Result<fnv_script::vm::XVal, String>> {
+    use fnv_script::vm::XVal;
+    match name {
+        "nvf_getblackjackstate" => {
+            let json = codemod_bridge()
+                .lock()
+                .ok()
+                .and_then(|b| b.snapshot_json.clone())
+                .unwrap_or_default();
+            Some(Ok(XVal::Str(json)))
+        }
+        "nvf_sendblackjackinput" => {
+            let cmd = match args.first() {
+                Some(XVal::Str(s)) if !s.is_empty() && s.len() <= 64 => s.clone(),
+                _ => return Some(Err("NVF_SendBlackjackInput expects a command string".into())),
+            };
+            if let Ok(mut b) = codemod_bridge().lock() {
+                if b.snapshot_json.is_none() {
+                    return Some(Ok(XVal::Num(0.0)));
+                }
+                if b.pending_inputs.len() < 16 {
+                    b.pending_inputs.push_back(cmd);
+                    return Some(Ok(XVal::Num(1.0)));
+                }
+            }
+            Some(Ok(XVal::Num(0.0)))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

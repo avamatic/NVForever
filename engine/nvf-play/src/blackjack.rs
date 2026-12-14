@@ -463,7 +463,7 @@ impl Plugin for BlackjackPlugin {
             .add_message::<BlackjackInput>()
             .add_systems(
                 Update,
-                (crate::coop_tables::blackjack::pump, run_aid, scripts_open, open, (keys, buttons, auto_play, follow, apply, step).chain().run_if(in_state(PlayState::Menu)), screen::draw, screen::fade)
+                (crate::coop_tables::blackjack::pump, run_aid, scripts_open, open, sync_codemod_bridge, (keys, buttons, auto_play, follow, apply, step).chain().run_if(in_state(PlayState::Menu)), screen::draw, screen::fade)
                     .chain()
                     .after(crate::menu::open_menus)
                     .in_set(PlaySet::Ui),
@@ -755,6 +755,108 @@ fn buttons(screen: Res<BlackjackScreen>, pressed: Query<Clicked, Changed<Pointer
         // The help box's Close (drawn by the lockpicking menu's help).
         if help.is_some_and(|h| h.0 == crate::lockpick::LockpickInput::CloseHelp) {
             out.write(BlackjackInput::CloseHelp);
+        }
+    }
+}
+
+/// Syncs the public Blackjack table snapshot to `fnv_game::blackjack` for code mods
+/// (`NVF_GetBlackjackState`) and drains queued code-mod commands (`NVF_SendBlackjackInput`).
+fn sync_codemod_bridge(
+    screen: Res<BlackjackScreen>,
+    time: AidTime,
+    mut out: MessageWriter<BlackjackInput>,
+) {
+    let Some(s) = screen.0.as_ref() else {
+        rules::set_codemod_snapshot(None);
+        return;
+    };
+    let now = time.elapsed_secs();
+    let busy = s.busy(now);
+    let dealer_cards: Vec<u8> = if s.table.hole_shown {
+        s.table.dealer.iter().map(|c| c.0).collect()
+    } else {
+        s.table.dealer.iter().take(1).map(|c| c.0).collect()
+    };
+    let legal = s.table.legal(s.chips);
+    let phase = match s.table.phase {
+        Phase::Betting => "Betting",
+        Phase::Playing => "Playing",
+        Phase::Over => "Over",
+    };
+    let hands: Vec<serde_json::Value> = s
+        .table
+        .hands
+        .iter()
+        .map(|h| {
+            serde_json::json!({
+                "cards": h.cards.iter().map(|c| c.0).collect::<Vec<u8>>(),
+                "bet": h.bet,
+                "doubled": h.doubled,
+                "from_split": h.from_split,
+                "stood": h.stood,
+                "surrendered": h.surrendered,
+                "outcome": serde_json::Value::Null,
+                "paid": h.paid,
+            })
+        })
+        .collect();
+    let snap = serde_json::json!({
+        "casino_id": s.casino.0,
+        "casino_name": s.def.name,
+        "phase": phase,
+        "busy": busy,
+        "rules": {
+            "min_bet": s.table.rules.min_bet,
+            "max_bet": s.table.rules.max_bet,
+            "payout": s.table.rules.payout,
+            "stay_soft17": s.table.rules.stay_soft17,
+        },
+        "decks": s.def.decks.max(1),
+        "shuffle_share": s.def.shuffle_share,
+        "luck_tilt": s.table.luck_tilt,
+        "bet": s.bet,
+        "chips": s.chips,
+        "earnings": s.earnings,
+        "max_winnings": s.max_winnings,
+        "dealer_cards": dealer_cards,
+        "hole_shown": s.table.hole_shown,
+        "hands": hands,
+        "active_hand": s.table.active,
+        "legal": {
+            "hit": legal.hit,
+            "stay": legal.stay,
+            "double": legal.double,
+            "split": legal.split,
+            "switch": legal.switch,
+            "surrender": legal.surrender,
+        },
+        "rounds": s.table.rounds,
+        "shoe_dealt": s.table.shoe.dealt() as u32,
+        "shoe_len": s.table.shoe.len() as u32,
+    });
+    rules::set_codemod_snapshot(Some(snap.to_string()));
+
+    for raw in rules::drain_codemod_inputs() {
+        let cmd = match raw.trim() {
+            "deal" => Some(BlackjackInput::Deal),
+            "max" => Some(BlackjackInput::MaxBet),
+            "hit" => Some(BlackjackInput::Play(Action::Hit)),
+            "stay" => Some(BlackjackInput::Play(Action::Stay)),
+            "double" => Some(BlackjackInput::Play(Action::Double)),
+            "split" => Some(BlackjackInput::Play(Action::Split)),
+            "switch" => Some(BlackjackInput::Play(Action::Switch)),
+            "surrender" => Some(BlackjackInput::Play(Action::Surrender)),
+            "help" => Some(BlackjackInput::CloseHelp),
+            "exit" => Some(BlackjackInput::Exit),
+            other => other
+                .strip_prefix("bet:")
+                .and_then(|n| n.trim().parse::<u32>().ok())
+                .map(BlackjackInput::SetBet),
+        };
+        if let Some(cmd) = cmd {
+            if !busy || cmd == BlackjackInput::CloseHelp {
+                out.write(cmd);
+            }
         }
     }
 }
@@ -1302,6 +1404,7 @@ fn step(time: AidTime, mut screen: ResMut<BlackjackScreen>, mut next: ResMut<Nex
 }
 
 fn close(mut screen: ResMut<BlackjackScreen>, mut script: Option<ResMut<ScriptState>>, mut sounds: MessageWriter<UiSound>, mut corner: Option<ResMut<crate::corner_messages::CornerMessages>>, mut net: ResMut<BlackjackNet>, mut sim: ResMut<SimState>) {
+    rules::set_codemod_snapshot(None);
     let Some(mut s) = screen.0.take() else { return };
     if s.coop.is_some() {
         // Walking away from the table (a hand not settled is given back, the host stands it).

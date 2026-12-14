@@ -225,6 +225,7 @@ impl Game<'_> {
             .or_else(|| crate::nvse_faction_modifiers::call(self, &name, args))
             .or_else(|| crate::nvse_refs::call(self, &name, subject, args))
             .or_else(|| crate::nvse_leveled::call(self, &name, args))
+            .or_else(|| crate::blackjack::codemod_call(&name, args))
     }
 
     pub fn invoke_named<E>(
