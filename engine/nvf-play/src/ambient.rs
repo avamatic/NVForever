@@ -51,7 +51,7 @@
 use crate::music::{cell_at, game_hour, AudioPlaces, LayeredMusic, Space};
 use crate::pause::Paused;
 use crate::player::Player;
-use crate::sfx::{distance_gain, folder_unlisted, heard_distance, heard_gain, heard_pan, one_shot_heard, resolve, static_gain, unpanned, OneShotNow, Out, Pan, Panned, PcmSound, Resolved, SecondListener, Sfx, SfxSettings, SoundSource};
+use crate::sfx::{distance_gain, folder_unlisted, heard_distance, heard_gain, heard_gain_without_atm, heard_pan, one_shot_heard, resolve, static_gain, unpanned, OneShotNow, Out, Pan, Panned, PcmSound, Resolved, SecondListener, Sfx, SfxSettings, SoundSource};
 use crate::sim::SimState;
 use crate::sound_cover::SoundCover;
 use crate::sound_grid::FixedGrid;
@@ -90,11 +90,48 @@ struct Playing {
     entity: Entity,
     level: Arc<[AtomicU32; 3]>,
     pan: Option<Pan>,
+    rate: u32,
+    /// Last distance (m) and `band_alpha_db_per_m` bits used to fit the spectral filter.
+    air_cache: Option<(f32, [u32; 8])>,
 }
 
 impl Playing {
     fn set(&self, gain: f32) {
         self.level[0].store(gain.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Update the loop's generic spectral filter if it has a `PhysicalFalloff` and moved
+    /// by `> max(2 m, 5%)` or its absorption curve changed (e.g. weather shift). Returns
+    /// `true` when an active spectral filter is attached (so caller should use `gain_without_atm`).
+    fn update_air_filter(&mut self, s: &fnv_combat::fx::Sound, dist_u: f32) -> bool {
+        let Some(pan) = self.pan.as_ref() else {
+            return false;
+        };
+        let Some(pf) = s.physical_falloff.as_ref() else {
+            if self.air_cache.take().is_some() {
+                pan.set_spectral_filter(None);
+            }
+            return false;
+        };
+        let upm = if pf.units_per_meter.is_finite() && pf.units_per_meter > 0.0 {
+            pf.units_per_meter
+        } else {
+            fnv_util::sound_falloff::DEFAULT_UNITS_PER_METER
+        };
+        let dr_m = ((dist_u - pf.ref_distance.max(1.0)) / upm).max(0.0);
+        let alpha_bits = pf.band_alpha_db_per_m.map(f32::to_bits);
+        let needs_refit = match self.air_cache {
+            None => true,
+            Some((last_dr, last_bits)) => {
+                last_bits != alpha_bits || (dr_m - last_dr).abs() > (2.0_f32).max(0.05 * last_dr)
+            }
+        };
+        if needs_refit {
+            let coeffs = pf.air_absorption_filter(dist_u, self.rate);
+            pan.set_spectral_filter(coeffs);
+            self.air_cache = Some((dr_m, alpha_bits));
+        }
+        pan.has_spectral_filter()
     }
 }
 
@@ -253,6 +290,7 @@ fn start_loop(
     debug!("ambient: {name} {path} loops");
     let speed = (1.0 + s.frequency_adjust_percent / 100.0).clamp(0.25, 4.0);
     let playback = PlaybackSettings::DESPAWN.with_speed(speed);
+    let rate = music.sample_rate();
     let entity = match &pan {
         Some(pan) => {
             // A placed loop sounds in the room it is heard in (unified audio_decide::decide).
@@ -308,7 +346,7 @@ fn start_loop(
         }
         None => commands.spawn((AudioPlayer::<LayeredMusic>(assets.0.add(music)), playback, AmbientSound)).id(),
     };
-    Some((Playing { entity, level, pan }, static_gain(&s)))
+    Some((Playing { entity, level, pan, rate, air_cache: None }, static_gain(&s)))
 }
 
 /// The loops' stream assets: as they are (background loops) and panned (placed ones).
@@ -452,13 +490,20 @@ fn play(
         if s.has("Loop") || m.looping {
             // Under water a sound so flagged is held silent (audio.md §15.2).
             let muted = sfx.submerged && s.has("Mute When Submerged");
-            let gain = if muted { 0.0 } else { static_gain(s) * heard_gain(s, eye, second.as_deref(), m.at) * volume };
             // Heard at the listener while it sounds (`crate::sound_cover`), held loops not.
             if let (false, false, Some(cover)) = (muted, held, cover.as_deref_mut()) {
                 cover.note(Some(SoundCover::key(crate::sound_cover::AMBIENT_KIND, m.key)), static_gain(s) * distance_gain(s, dist), dist, crate::sound_cover::LOOP_HOLD, cover_now);
             }
             sounding.push(m.key);
-            if let Some(p) = amb.loops.get(&m.key) {
+            if let Some(p) = amb.loops.get_mut(&m.key) {
+                let spectral_active = p.update_air_filter(s, heard_dist);
+                let gain = if muted {
+                    0.0
+                } else if spectral_active {
+                    static_gain(s) * heard_gain_without_atm(s, eye, second.as_deref(), m.at) * volume
+                } else {
+                    static_gain(s) * heard_gain(s, eye, second.as_deref(), m.at) * volume
+                };
                 p.set(gain);
                 if let Some(pan) = &p.pan {
                     pan.set(heard_pan(eye, player.heading, second.as_deref(), m.at));
@@ -472,7 +517,16 @@ fn play(
                 if file_pending(amb, sfx, &data.vfs, m.sound) {
                     continue;
                 }
-                let Some((p, _)) = start_loop(&mut commands, amb, sfx, &settings, &data.vfs, &mut streams, m.sound, pan, Some(m.at), pipeline.as_deref_mut()) else { continue };
+                let Some((mut p, _)) = start_loop(&mut commands, amb, sfx, &settings, &data.vfs, &mut streams, m.sound, pan, Some(m.at), pipeline.as_deref_mut()) else { continue };
+                let Some(s) = sfx.forms.sounds.get(&FormId(m.sound)) else { continue };
+                let spectral_active = p.update_air_filter(s, heard_dist);
+                let gain = if muted {
+                    0.0
+                } else if spectral_active {
+                    static_gain(s) * heard_gain_without_atm(s, eye, second.as_deref(), m.at) * volume
+                } else {
+                    static_gain(s) * heard_gain(s, eye, second.as_deref(), m.at) * volume
+                };
                 if let (Some(pan), Some(o)) = (&p.pan, occlusion.as_deref_mut()) {
                     o.track(p.entity, pan, m.at);
                 }

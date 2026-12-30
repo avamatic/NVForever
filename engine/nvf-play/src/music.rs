@@ -167,6 +167,11 @@ pub struct LayeredMusic {
 }
 
 impl LayeredMusic {
+    /// Sample rate (Hz) of the decoded streams.
+    pub(crate) fn sample_rate(&self) -> u32 {
+        self.rate.get()
+    }
+
     /// One file played as it is decoded, with a level the caller changes while it plays
     /// (the first of the three); `None` when it is not decoded.
     pub(crate) fn single(bytes: Arc<[u8]>, looping: bool) -> Option<(LayeredMusic, Arc<[AtomicU32; 3]>)> {

@@ -414,6 +414,12 @@ pub fn heard_gain(s: &Sound, eye: [f32; 3], second: Option<&SecondListener>, at:
     heard_by(eye, second, at, |d| distance_gain(s, d))
 }
 
+/// The distance gain excluding atmospheric absorption ([`distance_gain_without_atm`])
+/// for the nearer listener ([`heard_by`]).
+pub fn heard_gain_without_atm(s: &Sound, eye: [f32; 3], second: Option<&SecondListener>, at: [f32; 3]) -> f32 {
+    heard_by(eye, second, at, |d| distance_gain_without_atm(s, d))
+}
+
 /// The left and right gains ([`pan_gains`]) of a sound at `at` for the nearer listener:
 /// the player (`eye`, `heading`), or the [`SecondListener`] when it is nearer.
 pub fn heard_pan(eye: [f32; 3], heading: f32, second: Option<&SecondListener>, at: [f32; 3]) -> [f32; 2] {
@@ -433,6 +439,249 @@ pub const MAX_STOP_FADE_MS: u32 = 5_000;
 /// Block size (in frames) for secondary low-pass & gain-dB ease coefficient updates:
 /// coefficients are NEVER recomputed per sample.
 const CONTROL_COEFF_BLOCK: u16 = 64;
+/// Crossfade length (frames, ~2.7 ms at 48 kHz) when a live spectral filter updates
+/// mid-stream (e.g., moving loop or weather change).
+const CASCADE_XFADE_FRAMES: u16 = 128;
+
+/// Lock-free, wait-free try-seqlock slot carrying a generic 3-biquad spectral filter
+/// (`15` `f32` coefficients). `seq == 0` means bit-for-bit bypass; odd means writer is
+/// updating; even `> 0` is a published generation.
+#[derive(Debug)]
+struct CascadeSlot {
+    seq: std::sync::atomic::AtomicU32,
+    coeffs: [AtomicU32; 15],
+}
+
+impl CascadeSlot {
+    fn new() -> Self {
+        Self {
+            seq: std::sync::atomic::AtomicU32::new(0),
+            coeffs: std::array::from_fn(|_| AtomicU32::new(0)),
+        }
+    }
+
+    fn write(&self, coeffs: Option<fnv_util::sound_falloff::FilterCascadeCoeffs>) {
+        match coeffs {
+            None => {
+                self.seq.store(0, Ordering::Release);
+            }
+            Some(c) if c.is_stable() => {
+                let cur = self.seq.load(Ordering::Relaxed);
+                let base_even = cur & !1;
+                let mut odd = base_even.wrapping_add(1);
+                if odd == 0 {
+                    odd = 1;
+                }
+                self.seq.store(odd, Ordering::Release);
+                let vals = c.to_array();
+                for (dst, v) in self.coeffs.iter().zip(vals.iter()) {
+                    dst.store(v.to_bits(), Ordering::Relaxed);
+                }
+                let mut next_even = odd.wrapping_add(1);
+                if next_even == 0 {
+                    next_even = 2;
+                }
+                self.seq.store(next_even, Ordering::Release);
+            }
+            Some(_) => {
+                self.seq.store(0, Ordering::Release);
+            }
+        }
+    }
+
+    /// Wait-free try-read on the audio thread: returns `Some((seq, Some(coeffs)))` when a new
+    /// valid generation is observed, `Some((0, None))` when bypassed, or `None` if no change
+    /// (or if a concurrent write raced — caller retries next block).
+    fn try_read_if_changed(&self, last_seq: u32) -> Option<(u32, Option<fnv_util::sound_falloff::FilterCascadeCoeffs>)> {
+        let s1 = self.seq.load(Ordering::Acquire);
+        if s1 == last_seq {
+            return None;
+        }
+        if s1 == 0 {
+            return Some((0, None));
+        }
+        if s1 & 1 != 0 {
+            return None;
+        }
+        let mut vals = [0.0f32; 15];
+        for (dst, src) in vals.iter_mut().zip(self.coeffs.iter()) {
+            *dst = f32::from_bits(src.load(Ordering::Relaxed));
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
+        let s2 = self.seq.load(Ordering::Relaxed);
+        if s1 != s2 {
+            return None;
+        }
+        let c = fnv_util::sound_falloff::FilterCascadeCoeffs::from_array(vals);
+        if c.is_stable() {
+            Some((s1, Some(c)))
+        } else {
+            None
+        }
+    }
+}
+
+/// One Transposed Direct Form II biquad section (audio-thread state, zero allocation).
+#[derive(Clone, Copy, Debug)]
+struct Tdf2Biquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+}
+
+impl Tdf2Biquad {
+    fn new(c: fnv_util::sound_falloff::BiquadCoeffs) -> Self {
+        Self {
+            b0: c.b[0],
+            b1: c.b[1],
+            b2: c.b[2],
+            a1: c.a[0],
+            a2: c.a[1],
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    /// Initialize delay states to exact steady-state DC response for `x0` to prevent clicks.
+    fn seed_dc(&mut self, x0: f32) {
+        self.z2 = (self.b2 - self.a2) * x0;
+        self.z1 = (self.b1 - self.a1) * x0 + self.z2;
+        if self.z1.abs() < 1e-25 {
+            self.z1 = 0.0;
+        }
+        if self.z2.abs() < 1e-25 {
+            self.z2 = 0.0;
+        }
+    }
+
+    #[inline]
+    fn run(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.z1;
+        let mut z1 = self.b1 * x - self.a1 * y + self.z2;
+        let mut z2 = self.b2 * x - self.a2 * y;
+        if z1.abs() < 1e-25 {
+            z1 = 0.0;
+        }
+        if z2.abs() < 1e-25 {
+            z2 = 0.0;
+        }
+        self.z1 = z1;
+        self.z2 = z2;
+        y
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CascadeBank {
+    sections: [Tdf2Biquad; 3],
+}
+
+impl CascadeBank {
+    fn new(c: fnv_util::sound_falloff::FilterCascadeCoeffs) -> Self {
+        Self {
+            sections: [
+                Tdf2Biquad::new(c.sections[0]),
+                Tdf2Biquad::new(c.sections[1]),
+                Tdf2Biquad::new(c.sections[2]),
+            ],
+        }
+    }
+
+    fn seed_dc(&mut self, mut x0: f32) {
+        for s in &mut self.sections {
+            s.seed_dc(x0);
+            let den = 1.0 + s.a1 + s.a2;
+            let dc = if den.abs() > 1e-12 { (s.b0 + s.b1 + s.b2) / den } else { 1.0 };
+            x0 *= dc;
+        }
+    }
+
+    #[inline]
+    fn run(&mut self, mut x: f32) -> f32 {
+        for s in &mut self.sections {
+            x = s.run(x);
+        }
+        x
+    }
+}
+
+/// Audio-thread state for the generic 3-biquad spectral filter cascade.
+#[derive(Clone, Debug)]
+struct SpectralFilterState {
+    seq: u32,
+    poll_rem: u16,
+    active: Option<CascadeBank>,
+    /// Target bank during a 128-frame click-free crossfade (`None` in steady state).
+    xfade: Option<(CascadeBank, u16)>,
+    /// When `true`, sample 0 snaps directly (no crossfade) with steady-state DC init.
+    first_sample: bool,
+}
+
+impl SpectralFilterState {
+    fn new() -> Self {
+        Self {
+            seq: 0,
+            poll_rem: 0,
+            active: None,
+            xfade: None,
+            first_sample: true,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32, pan: &Pan) -> f32 {
+        if self.poll_rem == 0 {
+            self.poll_rem = CONTROL_COEFF_BLOCK;
+            if let Some((new_seq, next)) = pan.0.spectral.try_read_if_changed(self.seq) {
+                self.seq = new_seq;
+                match next {
+                    None => {
+                        self.active = None;
+                        self.xfade = None;
+                    }
+                    Some(coeffs) => {
+                        let mut bank = CascadeBank::new(coeffs);
+                        if self.first_sample || self.active.is_none() {
+                            bank.seed_dc(x);
+                            self.active = Some(bank);
+                            self.xfade = None;
+                        } else {
+                            bank.seed_dc(x);
+                            self.xfade = Some((bank, 0));
+                        }
+                    }
+                }
+            }
+        } else {
+            self.poll_rem -= 1;
+        }
+        self.first_sample = false;
+
+        let Some(active) = self.active.as_mut() else {
+            return x;
+        };
+        let y_old = active.run(x);
+        if let Some((target, frame)) = self.xfade.as_mut() {
+            let y_new = target.run(x);
+            let f = *frame + 1;
+            let t = (f as f32) / (f32::from(CASCADE_XFADE_FRAMES));
+            let y = y_old + t * (y_new - y_old);
+            if f >= CASCADE_XFADE_FRAMES {
+                self.active = Some(*target);
+                self.xfade = None;
+            } else {
+                *frame = f;
+            }
+            y
+        } else {
+            y_old
+        }
+    }
+}
 
 #[inline]
 fn pack_control_pair(value: f32, ease_ms: u32) -> u64 {
@@ -462,6 +711,10 @@ struct SoundControlsInner {
     lowpass_packed: AtomicU64,
     /// Smooth linear fade-out duration in ms (`0` = not fading; `1..=5000` = fading to stop).
     fade_stop_ms: AtomicU32,
+    /// Generic 3-biquad spectral filter cascade (`seq == 0`: bit-for-bit bypass).
+    /// Used by physical atmospheric absorption today; reusable for material absorption
+    /// or directional reflection taps later without coupling to ISO weather params.
+    spectral: CascadeSlot,
 }
 
 /// Left/right gains and extended lock-free acoustic controls shared with the audio thread
@@ -473,7 +726,7 @@ pub struct Pan(Arc<SoundControlsInner>);
 pub type SoundControls = Pan;
 
 impl Pan {
-    /// Not muffled, neutral gain, unset secondary low-pass and send override.
+    /// Not muffled, neutral gain, unset secondary low-pass, send override, and spectral filter.
     pub fn new(gains: [f32; 2]) -> Pan {
         Pan(Arc::new(SoundControlsInner {
             left: AtomicU32::new(gains[0].to_bits()),
@@ -483,6 +736,7 @@ impl Pan {
             gain_db_packed: AtomicU64::new(pack_control_pair(0.0, 0)),
             lowpass_packed: AtomicU64::new(pack_control_pair(0.0, 0)),
             fade_stop_ms: AtomicU32::new(0),
+            spectral: CascadeSlot::new(),
         }))
     }
 
@@ -562,6 +816,17 @@ impl Pan {
     pub fn lowpass_hz_eased(&self) -> (Option<f32>, u32) {
         let (v, ease) = unpack_control_pair(self.0.lowpass_packed.load(Ordering::Relaxed));
         if v.is_finite() && v >= MIN_LOWPASS_HZ { (Some(v), ease) } else { (None, ease) }
+    }
+
+    /// Set or clear the generic 3-biquad spectral filter cascade (independent of
+    /// `set_lowpass_hz` / category rules / codemod overrides). `None` bypasses bit-for-bit.
+    pub fn set_spectral_filter(&self, coeffs: Option<fnv_util::sound_falloff::FilterCascadeCoeffs>) {
+        self.0.spectral.write(coeffs);
+    }
+
+    /// Inspect whether a spectral filter cascade is currently published (`seq > 0`).
+    pub fn has_spectral_filter(&self) -> bool {
+        self.0.spectral.seq.load(Ordering::Acquire) != 0
     }
 
     /// Request a smooth linear fade-out to silence and stream termination (`1..=5000 ms`).
@@ -657,6 +922,8 @@ struct PanEase {
     /// Active smooth fade-out state (`stop-sound-fade`): remaining & total frames.
     fade_total_frames: u32,
     fade_elapsed_frames: u32,
+    /// Generic 3-biquad spectral filter cascade state (independent of `secondary_lowpass`).
+    spectral: SpectralFilterState,
 }
 
 impl PanEase {
@@ -683,6 +950,7 @@ impl PanEase {
             send: None,
             fade_total_frames: 0,
             fade_elapsed_frames: 0,
+            spectral: SpectralFilterState::new(),
         }
     }
 
@@ -889,6 +1157,7 @@ fn pan_frame(frame: impl Iterator<Item = Sample>, channels: usize, pan: &Pan, ea
     if let Some(f) = filter {
         m = f.run(m);
     }
+    let m = ease.spectral.process(m, pan);
     let (muffle_target, muffle_ease_ms) = pan.muffle_eased();
     let m = ease.muffled(m, muffle_target, muffle_ease_ms);
     let (lp_target, lp_ease_ms) = pan.lowpass_hz_eased();
@@ -1325,12 +1594,23 @@ impl PcmSound {
 /// The gain of a sound `distance` units from the listener: its attenuation curve between
 /// the minimum and the maximum distance (see the module notes).
 pub fn distance_gain(s: &Sound, distance: f32) -> f32 {
+    distance_gain_inner(s, distance, true)
+}
+
+/// Like [`distance_gain`], but omits ISO 9613-1 atmospheric absorption when a
+/// [`fnv_util::sound_falloff::PhysicalFalloff`] is set (for voices that already run
+/// [`Pan::set_spectral_filter`] so atmospheric loss is not double-counted).
+pub fn distance_gain_without_atm(s: &Sound, distance: f32) -> f32 {
+    distance_gain_inner(s, distance, false)
+}
+
+fn distance_gain_inner(s: &Sound, distance: f32, include_atm: bool) -> f32 {
     // A sound at a broken place (NaN, infinite) is not heard.
     if !distance.is_finite() {
         return 0.0;
     }
     if let Some(ref pf) = s.physical_falloff {
-        return pf.gain(distance);
+        return if include_atm { pf.gain(distance) } else { pf.gain_without_atm(distance) };
     }
     let curve = s.attenuation_curve.unwrap_or(DEFAULT_ATTENUATION_CURVE).map(|p| (p / 100.0).clamp(0.0, 1.0));
     let (min, max) = (s.min_distance.max(1.0), s.max_distance);
@@ -1369,6 +1649,15 @@ pub fn placed_gain(s: &Sound, distance: f32) -> f32 {
         return 1.0;
     }
     distance_gain(s, distance)
+}
+
+/// Like [`placed_gain`], omitting atmospheric absorption for voices running a spectral
+/// air-absorption cascade.
+pub fn placed_gain_without_atm(s: &Sound, distance: f32) -> f32 {
+    if no_radii(s) && distance.is_finite() {
+        return 1.0;
+    }
+    distance_gain_without_atm(s, distance)
 }
 
 /// A five-point curve at `t` (0 at the inner radius, 1 at the outer): the points stand
@@ -3128,7 +3417,30 @@ fn one_shot_ready_inner(out: &mut Out, sfx: &mut Sfx, r: &Resolved, handle: Hand
     }
     sfx.played += 1;
     log_key("starts");
-    let playback = PlaybackSettings::DESPAWN.with_volume(Volume::Linear(gain)).with_speed(speed);
+    // Exact ISO 9613-1 3-biquad spectral air absorption (independent of category/codemod
+    // `params.lowpass_hz`, so mod overrides never clobber physical air attenuation).
+    // When active on a placed PCM voice, omit broadband `atm` from `Volume::Linear` so
+    // atmospheric loss is not double-counted; culling, delay eligibility, cover notes,
+    // and `info.distance_gain` all keep full `gain` with `atm`.
+    let air_coeffs = if !interface && !own_place && !unpanned(s) && !stereo && placed.is_some() {
+        at.zip(eye).zip(out.assets.get(&handle)).and_then(|((at, eye), pcm)| {
+            s.physical_falloff.and_then(|pf| pf.air_absorption_filter(heard_distance(eye, out.second, at), pcm.rate))
+        })
+    } else {
+        None
+    };
+    let playback_gain = if air_coeffs.is_some() {
+        let at_distance_no_atm = |d: f32| match wanted {
+            Wanted::Actor(_) => distance_gain_without_atm(s, d),
+            _ if stereo && d.is_finite() => 1.0,
+            _ => placed_gain_without_atm(s, d),
+        };
+        let heard_no_atm = at.zip(eye).filter(|_| !own_place).map_or(1.0, |(at, e)| heard_by(e, out.second, at, at_distance_no_atm));
+        static_gain(s) * heard_no_atm * settings.volume.max(0.0) * scale
+    } else {
+        gain
+    };
+    let playback = PlaybackSettings::DESPAWN.with_volume(Volume::Linear(playback_gain)).with_speed(speed);
     let category = SoundCategory::of_effect(s.edid.as_deref());
     let sound_id = crate::audio_decide::next_sound_id();
     let info = crate::audio_decide::sound_info_for_soun(
@@ -3179,6 +3491,9 @@ fn one_shot_ready_inner(out: &mut Out, sfx: &mut Sfx, r: &Resolved, handle: Hand
         // This playing's own asset: the samples are shared, the pan and reverb are its own.
         (Some(placed), Some(pcm)) => {
             let ctrl = placed.pan.clone();
+            if air_coeffs.is_some() {
+                ctrl.set_spectral_filter(air_coeffs);
+            }
             let cmd = out.commands.spawn((
                 AudioPlayer::<PcmSound>(out.assets.add(own(pcm, Some(ctrl.clone()), reverb))),
                 playback,
@@ -4634,6 +4949,117 @@ mod tests {
         app.update();
         assert_eq!(app.world().resource::<Sfx>().delayed.len(), 1);
         assert_eq!(count::<OneShot>(&mut app), 1);
+    }
+
+    #[test]
+    fn physical_falloff_attaches_spectral_filter_and_avoids_double_counting() {
+        let (mut app, _files) = sound_app_with_output();
+        beep_ready(&mut app);
+        app.insert_resource(Player {
+            heading: 0.0,
+            pitch: 0.0,
+            eye_height: 100.0,
+            feet: [0.0; 3],
+            body_eye: None,
+            body_view: None,
+            placed: None,
+        });
+        let pf = fnv_util::sound_falloff::PhysicalFalloff {
+            ref_distance: 2.0 * fnv_util::sound_falloff::DEFAULT_UNITS_PER_METER,
+            max_distance: 1000.0 * fnv_util::sound_falloff::DEFAULT_UNITS_PER_METER,
+            // Bright HF-weighted source so gain_without_atm differs markedly from gain().
+            band_weights: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            band_alpha_db_per_m: [0.00019, 0.00062, 0.00146, 0.00259, 0.00500, 0.01371, 0.04708, 0.16416],
+            ..Default::default()
+        };
+        app.world_mut().resource_mut::<Sfx>().forms.sounds.get_mut(&BEEP).unwrap().physical_falloff = Some(pf);
+        // 102 m away (~100 m past r0): 8 kHz air loss ~16.4 dB -> gain >= 0.001 (plays!),
+        // while gain_without_atm is ~6.6x larger than gain().
+        let dist_u = 102.0 * fnv_util::sound_falloff::DEFAULT_UNITS_PER_METER;
+        app.world_mut().write_message(PlaySound { sound: BEEP, at: Some([dist_u, 0.0, 100.0]) });
+        app.update();
+        let mut q = app.world_mut().query::<(&SoundAt, &PlaybackSettings)>();
+        let (sa, pb) = q.iter(app.world()).next().expect("placed sound spawned");
+        assert!(sa.pan.has_spectral_filter(), "generic spectral filter attached");
+        // Category/codemod lowpass_hz stays independent and untouched by physical air absorption.
+        assert_eq!(sa.pan.lowpass_hz_eased().0, None);
+        let vol = pb.volume.to_linear();
+        let expect_no_atm = pf.gain_without_atm(dist_u);
+        let expect_with_atm = pf.gain(dist_u);
+        assert!(expect_no_atm > expect_with_atm * 4.0);
+        assert!((vol - expect_no_atm).abs() < 1e-4, "playback vol={vol}, expected gain_without_atm={expect_no_atm}");
+
+        // Farther away where full `gain()` (with atm) drops below 0.001, culling still triggers.
+        let cull_u = 280.0 * fnv_util::sound_falloff::DEFAULT_UNITS_PER_METER;
+        assert!(pf.gain(cull_u) < 0.001 && pf.gain_without_atm(cull_u) > 0.005);
+        let before = count::<OneShot>(&mut app);
+        app.world_mut().write_message(PlaySound { sound: BEEP, at: Some([cull_u, 0.0, 100.0]) });
+        app.update();
+        assert_eq!(count::<OneShot>(&mut app), before, "sound with full gain < 0.001 must still be culled");
+    }
+
+    #[test]
+    fn spectral_filter_sine_response_bypass_and_click_free_crossfade() {
+        let rate = 48_000u32;
+        let pf = fnv_util::sound_falloff::PhysicalFalloff {
+            ref_distance: 2.0 * fnv_util::sound_falloff::DEFAULT_UNITS_PER_METER,
+            max_distance: 2000.0 * fnv_util::sound_falloff::DEFAULT_UNITS_PER_METER,
+            band_alpha_db_per_m: [0.00019, 0.00062, 0.00146, 0.00259, 0.00500, 0.01371, 0.04708, 0.16416],
+            ..Default::default()
+        };
+        let coeffs_200 = pf.air_absorption_filter(202.0 * fnv_util::sound_falloff::DEFAULT_UNITS_PER_METER, rate).unwrap();
+        let coeffs_500 = pf.air_absorption_filter(502.0 * fnv_util::sound_falloff::DEFAULT_UNITS_PER_METER, rate).unwrap();
+
+        // Bit-for-bit bypass when unset.
+        let pan_bypass = Pan::center();
+        let mut ease_bypass = PanEase::new(rate);
+        for i in 0..128 {
+            let x = (i as f32 * 0.1).sin();
+            assert_eq!(ease_bypass.spectral.process(x, &pan_bypass), x);
+        }
+
+        // Measured steady-state sine attenuation matches magnitude_db() within 0.3 dB.
+        for &freq in &[125.0f32, 1000.0, 4000.0, 8000.0] {
+            let pan = Pan::center();
+            pan.set_spectral_filter(Some(coeffs_200));
+            // Independent low-pass slot stays unset.
+            pan.set_lowpass_hz(Some(18_000.0), 0);
+            let mut ease = PanEase::new(rate);
+            let n = 4800usize;
+            let (mut e_in, mut e_out) = (0.0f64, 0.0f64);
+            for i in 0..n {
+                let x = (std::f32::consts::TAU * freq * (i as f32) / (rate as f32)).sin() * 0.5;
+                let y = ease.spectral.process(x, &pan);
+                if i >= n / 2 {
+                    e_in += (x as f64) * (x as f64);
+                    e_out += (y as f64) * (y as f64);
+                }
+            }
+            let got_db = (10.0 * (e_out / e_in).max(1e-30).log10()) as f32;
+            let expect_db = coeffs_200.magnitude_db(freq, rate as f32);
+            assert!((got_db - expect_db).abs() < 0.3, "f={freq}Hz: got={got_db:.2} expect={expect_db:.2}");
+        }
+
+        // Live mid-stream update crossfades smoothly without spikes/clicks.
+        let pan = Pan::center();
+        pan.set_spectral_filter(Some(coeffs_200));
+        let mut ease = PanEase::new(rate);
+        let freq = 4000.0f32;
+        let max_signal_step = std::f32::consts::TAU * freq / (rate as f32) * 0.5;
+        let mut prev = 0.0f32;
+        for i in 0..600 {
+            if i == 256 {
+                pan.set_spectral_filter(Some(coeffs_500));
+            }
+            let x = (std::f32::consts::TAU * freq * (i as f32) / (rate as f32)).sin() * 0.5;
+            let y = ease.spectral.process(x, &pan);
+            assert!(y.is_finite());
+            if i > 10 {
+                assert!((y - prev).abs() < max_signal_step * 2.5, "click at sample {i}: {prev} -> {y}");
+            }
+            prev = y;
+        }
+        assert!(ease.spectral.xfade.is_none(), "crossfade finished cleanly");
     }
 
     #[test]
